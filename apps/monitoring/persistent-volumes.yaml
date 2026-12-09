@@ -82,6 +82,35 @@ spec:
 apiVersion: v1
 kind: PersistentVolume
 metadata:
+  name: monitoring-grafana-postgres
+  labels:
+    app.kubernetes.io/name: monitoring
+    app.kubernetes.io/component: grafana-postgres
+    app.kubernetes.io/part-of: monitoring
+spec:
+  capacity:
+    storage: 5Gi
+  volumeMode: Filesystem
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: monitoring-local
+  local:
+    # Nested inside the Grafana volume on purpose: the existing stopped-writer
+    # Grafana capture must include a consistent copy of the PostgreSQL data.
+    path: /filesystem/k3s/data/monitoring/grafana/postgres
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - openmediavault
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
   name: monitoring-loki
   labels:
     app.kubernetes.io/name: monitoring

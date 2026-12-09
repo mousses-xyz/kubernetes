@@ -147,24 +147,32 @@ spec:
                 requests:
                   storage: 2Gi
     grafana:
-      # Grafana 13.2.8 carries the SQLite startup-lock fixes from 13.2.7
-      # and the current security fixes. Pin the distroless image by digest.
+      # Grafana 13.2.8 carries the current security fixes. Pin the distroless
+      # image by digest.
       image:
         tag: 13.2.8-distroless
         sha: dfc2d145e21ddb7b3fe265be534b81cf528d6cfe264c5dd8ba00ef370da55fb6
+      env:
+        GF_DATABASE_TYPE: postgres
+        GF_DATABASE_HOST: grafana-postgres.monitoring.svc.cluster.local:5432
+        GF_DATABASE_NAME: grafana
+        GF_DATABASE_USER: grafana
+        GF_DATABASE_SSL_MODE: disable
+      envValueFrom:
+        GF_DATABASE_PASSWORD:
+          secretKeyRef:
+            name: grafana-postgres
+            key: password
       grafana.ini:
         analytics:
           reporting_enabled: false
           check_for_updates: false
           check_for_plugin_updates: false
         database:
-          # This Grafana runs as one instance on the local SQLite database.
+          # This Grafana runs as a single instance backed by PostgreSQL.
           high_availability: false
-          wal: true
-          query_retries: 10
-          transaction_retries: 10
-          max_open_conn: 2
-          max_idle_conn: 2
+          max_open_conn: 10
+          max_idle_conn: 5
         plugins:
           # The monitoring namespace cannot reach grafana.com. Use the
           # plugins bundled in the image and avoid startup update attempts.

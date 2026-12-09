@@ -4,6 +4,7 @@ resources:
   - namespace.yaml
   - storage-class.yaml
   - persistent-volumes.yaml
+  - grafana-postgres.yaml
   - helmchart-kube-prometheus-stack.yaml
   - helmchart-blackbox-exporter.yaml
   - helmchart-loki.yaml
