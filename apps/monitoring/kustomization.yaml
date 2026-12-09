@@ -5,6 +5,7 @@ resources:
   - storage-class.yaml
   - persistent-volumes.yaml
   - helmchart-kube-prometheus-stack.yaml
+  - helmchart-blackbox-exporter.yaml
   - helmchart-loki.yaml
   - helmchart-alloy.yaml
   - certificate.yaml
@@ -15,6 +16,8 @@ resources:
   - ../_shared/network-policy/baseline
   - ../_shared/network-policy/dns-egress
   - networkpolicy.yaml
+  - probe-homepage.yaml
+  - prometheusrule-homepage.yaml
 patches:
   - target:
       group: traefik.io

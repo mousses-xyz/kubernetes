@@ -1,0 +1,25 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: homepage-healthcheck
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: homepage
+    app.kubernetes.io/part-of: monitoring
+spec:
+  groups:
+    - name: homepage.healthcheck
+      rules:
+        - alert: HomepageHealthcheckFailed
+          expr: |
+            max by (job, instance, app, namespace) (
+              (probe_success{job="homepage"} == 0)
+              or
+              (probe_http_status_code{job="homepage"} != 200)
+            )
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Homepage healthcheck is not returning HTTP 200"
+            description: "The blackbox probe for {{ $labels.instance }} has failed or returned a non-200 status for 2 minutes."

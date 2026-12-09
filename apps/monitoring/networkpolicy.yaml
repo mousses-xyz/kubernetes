@@ -60,6 +60,37 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
+  name: allow-blackbox-exporter-egress
+  namespace: monitoring
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: prometheus-blackbox-exporter
+  policyTypes:
+    - Egress
+  egress:
+    # The probe target resolves to the Traefik node endpoint.
+    - to:
+        - ipBlock:
+            cidr: 10.9.20.14/32
+      ports:
+        - protocol: TCP
+          port: 443
+    # Also match the Traefik endpoint after Service DNAT.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
   name: allow-litellm-metrics-egress
   namespace: monitoring
 spec:

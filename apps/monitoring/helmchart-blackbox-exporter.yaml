@@ -1,0 +1,38 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: blackbox-exporter
+  namespace: kube-system
+spec:
+  # prometheus-blackbox-exporter 12.1.1 / appVersion v0.30.0
+  # sha256: b742aa53a2b458e67103f25284b7f1ce5ea2e33ca663e146a132a09e78711e3d
+  chart: https://github.com/prometheus-community/helm-charts/releases/download/prometheus-blackbox-exporter-12.1.1/prometheus-blackbox-exporter-12.1.1.tgz
+  targetNamespace: monitoring
+  createNamespace: true
+  failurePolicy: abort
+  timeout: 15m
+  valuesContent: |-
+    fullnameOverride: blackbox-exporter
+    commonLabels:
+      app.kubernetes.io/part-of: monitoring
+    replicas: 1
+    config:
+      modules:
+        http_2xx:
+          prober: http
+          timeout: 5s
+          http:
+            follow_redirects: true
+            preferred_ip_protocol: ip4
+            valid_http_versions:
+              - HTTP/1.1
+              - HTTP/2.0
+    service:
+      port: 9115
+    resources:
+      requests:
+        cpu: 10m
+        memory: 20Mi
+      limits:
+        cpu: 100m
+        memory: 64Mi
