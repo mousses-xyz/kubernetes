@@ -73,21 +73,26 @@ spec:
               value: /var/lib/postgresql/data/pgdata
           startupProbe:
             exec:
-              command: ["pg_isready", "-U", "grafana", "-d", "grafana"]
-            failureThreshold: 60
+              # Probe the always-present postgres database. The grafana
+              # database is created by the image entrypoint after initdb.
+              command: ["pg_isready", "-U", "grafana", "-d", "postgres"]
+            failureThreshold: 180
             periodSeconds: 5
-            timeoutSeconds: 3
+            timeoutSeconds: 5
           readinessProbe:
             exec:
-              command: ["pg_isready", "-U", "grafana", "-d", "grafana"]
+              command: ["pg_isready", "-U", "grafana", "-d", "postgres"]
             periodSeconds: 5
             timeoutSeconds: 3
           livenessProbe:
             exec:
-              command: ["pg_isready", "-U", "grafana", "-d", "grafana"]
-            initialDelaySeconds: 30
-            periodSeconds: 15
-            timeoutSeconds: 3
+              command: ["pg_isready", "-U", "grafana", "-d", "postgres"]
+            # Btrfs fsync and crash recovery can take minutes. Do not let
+            # liveness kill PostgreSQL while it is replaying WAL.
+            initialDelaySeconds: 300
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 20
           resources:
             # OMV has little unreserved capacity; keep the request small so
             # the monitoring backup worker still fits its reservation budget.
@@ -109,6 +114,11 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
+            - name: run
+              mountPath: /var/run/postgresql
+      volumes:
+        - name: run
+          emptyDir: {}
       terminationGracePeriodSeconds: 60
   volumeClaimTemplates:
     - metadata:
