@@ -147,6 +147,38 @@ spec:
                 requests:
                   storage: 2Gi
     grafana:
+      # Grafana 13.2.8 carries the SQLite startup-lock fixes from 13.2.7
+      # and the current security fixes. Pin the distroless image by digest.
+      image:
+        tag: 13.2.8-distroless
+        sha: dfc2d145e21ddb7b3fe265be534b81cf528d6cfe264c5dd8ba00ef370da55fb6
+      grafana.ini:
+        analytics:
+          reporting_enabled: false
+          check_for_updates: false
+          check_for_plugin_updates: false
+        database:
+          # This Grafana runs as one instance on the local SQLite database.
+          high_availability: false
+          wal: true
+          query_retries: 10
+          transaction_retries: 10
+          max_open_conn: 2
+          max_idle_conn: 2
+        plugins:
+          # The monitoring namespace cannot reach grafana.com. Use the
+          # plugins bundled in the image and avoid startup update attempts.
+          preinstall_disabled: true
+          preinstall_auto_update: false
+          plugin_admin_enabled: false
+      readinessProbe:
+        httpGet:
+          path: /api/health
+          port: grafana
+        timeoutSeconds: 10
+        failureThreshold: 6
+      livenessProbe:
+        failureThreshold: 30
       defaultDashboardsEnabled: true
       podSecurityContext:
         runAsNonRoot: true
