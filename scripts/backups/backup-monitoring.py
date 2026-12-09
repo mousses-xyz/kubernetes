@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import ExitStack
-import configparser
 from datetime import datetime, timezone
 import hashlib
 import importlib.util
@@ -161,7 +160,7 @@ def guarded_patch(kind, name, resource, operations):
                capture=True, sensitive=True)
 
 
-def check_journal(state, component):
+def check_journal(state, component, *, allow_legacy=False):
     if (state.get("component") != component or not valid_generation(state.get("backup_id")) or
             state.get("original_replicas") != 1 or not state.get("workload_uid") or
             not state.get("claim_uid") or not state.get("volume_uid") or
@@ -173,6 +172,20 @@ def check_journal(state, component):
             not state.get("operator_uid") or not re.fullmatch(r"[0-9a-f]{64}", state.get("operator_hash", "")) or
             state.get("operator_original_paused") not in (None, False)):
         raise setup.SetupError("invalid durable operator journal: " + component)
+    if "companion_kind" in setup.PROTECTED[component]:
+        keys = ("companion_uid", "companion_hash", "companion_original_replicas",
+                "companion_claim_uid", "companion_volume_uid", "companion_pod_uids")
+        present = [key in state for key in keys]
+        if any(present) and not all(present):
+            raise setup.SetupError("incomplete companion journal: " + component)
+        if not any(present):
+            if not allow_legacy:
+                raise setup.SetupError("legacy journal has no companion state: " + component)
+        elif (not state["companion_uid"] or not re.fullmatch(r"[0-9a-f]{64}", state["companion_hash"]) or
+              state["companion_original_replicas"] != 1 or not state["companion_claim_uid"] or
+              not state["companion_volume_uid"] or not isinstance(state["companion_pod_uids"], list) or
+              len(state["companion_pod_uids"]) != 1):
+            raise setup.SetupError("invalid companion journal: " + component)
 
 
 def check_binding(component, state):
@@ -196,6 +209,27 @@ def checked_controller(component, state):
     if (resource["metadata"]["uid"] != state["workload_uid"] or
             controller_hash(resource) != state["controller_hash"]):
         raise setup.SetupError("writer controller identity or specification changed: " + component)
+    check_retention(resource)
+    return resource
+
+
+def companion(component):
+    settings = setup.PROTECTED[component]
+    if "companion_kind" not in settings:
+        return None
+    resource = setup.get_object(settings["companion_kind"], settings["companion_name"], NS, sensitive=True)
+    if not resource:
+        raise setup.SetupError("companion controller disappeared: " + component)
+    return resource
+
+
+def checked_companion(component, state):
+    settings = setup.PROTECTED[component]
+    setup.check_companion_binding(component, settings, state=state)
+    resource = companion(component)
+    if (resource["metadata"]["uid"] != state["companion_uid"] or
+            controller_hash(resource) != state["companion_hash"]):
+        raise setup.SetupError("companion controller identity or specification changed: " + component)
     check_retention(resource)
     return resource
 
@@ -246,6 +280,25 @@ def set_replicas(component, state, target):
             time.sleep(0.2)
 
 
+def set_companion_replicas(component, state, target):
+    settings = setup.PROTECTED[component]
+    for attempt in range(5):
+        resource = checked_companion(component, state)
+        current = resource["spec"].get("replicas")
+        if current == target:
+            return
+        if current not in (0, 1):
+            raise setup.SetupError("companion replica count changed outside backup: " + component)
+        try:
+            guarded_patch(settings["companion_kind"], settings["companion_name"], resource,
+                          [{"op": "replace", "path": "/spec/replicas", "value": target}])
+            return
+        except setup.SetupError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
+
+
 def wait_paused(component, state):
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
@@ -256,6 +309,19 @@ def wait_paused(component, state):
             return
         time.sleep(2)
     raise setup.SetupError("operator did not acknowledge its pause: " + component)
+
+
+def assert_companion_stopped(component, state):
+    settings = setup.PROTECTED[component]
+    resource = checked_companion(component, state)
+    if resource["spec"].get("replicas") != 0:
+        raise setup.SetupError("companion controller restarted during capture: " + component)
+    if claim_pods(settings["companion_claim"]):
+        raise setup.SetupError("a Pod still holds the companion PVC: " + component)
+    for container in runtime_containers():
+        labels = container.get("labels", {})
+        if labels.get("io.kubernetes.pod.uid") in state["companion_pod_uids"]:
+            raise setup.SetupError("the PostgreSQL companion is still running: " + component)
 
 
 def assert_stopped(component, state):
@@ -270,19 +336,37 @@ def assert_stopped(component, state):
     for container in runtime_containers():
         labels = container.get("labels", {})
         if labels.get("io.kubernetes.pod.uid") in state["pod_uids"] or (
-                labels.get("io.kubernetes.pod.namespace") == NS and container.get("metadata", {}).get("name") == component):
+                labels.get("io.kubernetes.pod.namespace") == NS and
+                container.get("metadata", {}).get("name") == setup.PROTECTED[component].get("container", component)):
             raise setup.SetupError("a production writer is still running: " + component)
+    if "companion_kind" in setup.PROTECTED[component]:
+        assert_companion_stopped(component, state)
 
 
 def stop_writer(component, state):
-    if "operator_kind" in setup.PROTECTED[component]:
+    settings = setup.PROTECTED[component]
+    if "operator_kind" in settings:
         set_paused(component, state, True)
         wait_paused(component, state)
+    # Stop PostgreSQL first so the application cannot write while its
+    # database is being shut down. Both stores are stopped before capture.
+    if "companion_kind" in settings:
+        set_companion_replicas(component, state, 0)
+        deadline = time.monotonic() + 660
+        while time.monotonic() < deadline:
+            checked_companion(component, state)
+            if not claim_pods(settings["companion_claim"]):
+                assert_companion_stopped(component, state)
+                print(component + " PostgreSQL companion stopped", flush=True)
+                break
+            time.sleep(2)
+        else:
+            raise setup.SetupError("PostgreSQL companion did not stop: " + component)
     set_replicas(component, state, 0)
     deadline = time.monotonic() + 660
     while time.monotonic() < deadline:
         checked_controller(component, state)
-        if not claim_pods(setup.PROTECTED[component]["claim"]):
+        if not claim_pods(settings["claim"]):
             assert_stopped(component, state)
             print(component + " writer Pods and runtime containers stopped", flush=True)
             return
@@ -290,29 +374,61 @@ def stop_writer(component, state):
     raise setup.SetupError("production writer did not stop: " + component)
 
 
+def wait_companion_ready(component, state):
+    settings = setup.PROTECTED[component]
+    deadline = time.monotonic() + 660
+    while time.monotonic() < deadline:
+        resource = checked_companion(component, state)
+        pods = claim_pods(settings["companion_claim"])
+        if resource["spec"].get("replicas") == 1 and len(pods) == 1 and setup.ready(pods[0]):
+            current = next((item for item in pods[0].get("status", {}).get("containerStatuses", [])
+                            if item["name"] == settings["companion_container"]), {})
+            if (current.get("imageID") != settings["companion_image_id"] or
+                    pods[0]["spec"].get("nodeName") != "openmediavault"):
+                raise setup.SetupError("restarted PostgreSQL image or placement changed: " + component)
+            return
+        time.sleep(2)
+    raise setup.SetupError("PostgreSQL recovery timed out; durable journal retained: " + component)
+
+
 def resume_writer(component, state):
     check_journal(state, component)
+    settings = setup.PROTECTED[component]
     checked_controller(component, state)
+    companion_resource = checked_companion(component, state) if "companion_kind" in settings else None
+    if companion_resource:
+        set_companion_replicas(component, state, 1)
+        wait_companion_ready(component, state)
+        print(component + " PostgreSQL companion restarted and ready", flush=True)
     resource = checked_operator(component, state)
     if resource:
         # Its desired replica count stayed at one throughout the backup.
         set_paused(component, state, False)
     else:
         set_replicas(component, state, 1)
-    settings = setup.PROTECTED[component]
     deadline = time.monotonic() + 900
     while time.monotonic() < deadline:
         resource = checked_controller(component, state)
         pods = claim_pods(settings["claim"])
         if resource["spec"].get("replicas") == 1 and len(pods) == 1 and setup.ready(pods[0]):
             current = next((item for item in pods[0].get("status", {}).get("containerStatuses", [])
-                            if item["name"] == component), {})
+                            if item["name"] == settings.get("container", component)), {})
             if current.get("imageID") != settings["image_id"] or pods[0]["spec"].get("nodeName") != "openmediavault":
                 raise setup.SetupError("restarted writer image or placement changed: " + component)
             resource = checked_operator(component, state)
             if resource and (resource["spec"].get("paused", False) or resource.get("status", {}).get("paused", False)):
                 time.sleep(2)
                 continue
+            if companion_resource:
+                health_deadline = time.monotonic() + 300
+                while time.monotonic() < health_deadline:
+                    try:
+                        service_health(component)
+                        break
+                    except (setup.SetupError, subprocess.TimeoutExpired, ValueError):
+                        time.sleep(5)
+                else:
+                    raise setup.SetupError("Grafana did not become healthy after PostgreSQL recovery: " + component)
             save(journal_path(component), {**state, "phase": "resumed", "resumed_at": now()})
             print(component + " restarted and ready; capture downtime ended", flush=True)
             return
@@ -325,7 +441,7 @@ def recover_writers():
         path = journal_path(component)
         if path.exists() or path.is_symlink():
             state = saved(path)
-            check_journal(state, component)
+            check_journal(state, component, allow_legacy=state.get("phase") == "resumed")
             if state["phase"] != "resumed":
                 resume_writer(component, state)
 
@@ -493,24 +609,51 @@ def unchanged_dependencies(config):
 
 
 def check_grafana_backend():
-    resource = setup.get_object("configmap", "kube-prometheus-stack-grafana", NS, sensitive=True)
-    if not resource:
-        raise setup.SetupError("Grafana configuration disappeared")
-    parser = configparser.ConfigParser(interpolation=None)
-    try:
-        parser.read_string(resource.get("data", {}).get("grafana.ini", ""))
-    except configparser.Error:
-        raise setup.SetupError("Grafana configuration could not be parsed; contents omitted") from None
-    container = next(item for item in workload("grafana")["spec"]["template"]["spec"]["containers"]
+    settings = setup.PROTECTED["grafana"]
+    deployment = workload("grafana")
+    container = next(item for item in deployment["spec"]["template"]["spec"]["containers"]
                      if item["name"] == "grafana")
-    if (parser.get("database", "type", fallback="sqlite3") != "sqlite3" or
-            parser.get("database", "url", fallback="") or container.get("envFrom") or
-            any(item["name"].startswith("GF_DATABASE_") for item in container.get("env", [])) or
-            any("database." in argument for argument in container.get("args", []))):
-        raise setup.SetupError("Grafana database backend differs from the verified local SQLite inventory")
-    database = setup.BASE / "grafana/grafana.db"
-    if database.is_symlink() or not database.is_file():
-        raise setup.SetupError("Grafana SQLite database is missing or not a regular file")
+    env = {item["name"]: item for item in container.get("env", [])}
+
+    def literal(name):
+        item = env.get(name)
+        return item.get("value") if item and "value" in item else None
+
+    def secret_ref(name):
+        return env.get(name, {}).get("valueFrom", {}).get("secretKeyRef")
+
+    if (literal("GF_DATABASE_TYPE") != "postgres" or
+            literal("GF_DATABASE_HOST") != "grafana-postgres.monitoring.svc.cluster.local:5432" or
+            literal("GF_DATABASE_NAME") != "grafana" or
+            literal("GF_DATABASE_USER") != "grafana" or
+            literal("GF_DATABASE_SSL_MODE") not in (None, "disable")):
+        raise setup.SetupError("Grafana does not use the verified PostgreSQL backend")
+    ref = secret_ref("GF_DATABASE_PASSWORD")
+    if (not ref or ref.get("name") != "grafana-postgres" or ref.get("key") != "password" or
+            ref.get("optional") not in (None, False)):
+        raise setup.SetupError("Grafana database password reference changed")
+    secret = setup.get_object("secret", "grafana-postgres", NS, sensitive=True)
+    if not secret or "password" not in secret.get("data", {}):
+        raise setup.SetupError("Grafana PostgreSQL password Secret is missing")
+    companion_resource = companion("grafana")
+    companion_container = next(item for item in companion_resource["spec"]["template"]["spec"]["containers"]
+                               if item["name"] == settings["companion_container"])
+    companion_env = {item["name"]: item for item in companion_container.get("env", [])}
+    if (companion_env.get("POSTGRES_DB", {}).get("value") != "grafana" or
+            companion_env.get("POSTGRES_USER", {}).get("value") != "grafana" or
+            companion_env.get("PGDATA", {}).get("value") != "/var/lib/postgresql/data/pgdata"):
+        raise setup.SetupError("PostgreSQL companion environment changed")
+    companion_ref = companion_env.get("POSTGRES_PASSWORD", {}).get("valueFrom", {}).get("secretKeyRef")
+    if not companion_ref or companion_ref.get("name") != "grafana-postgres" or companion_ref.get("key") != "password":
+        raise setup.SetupError("PostgreSQL companion password reference changed")
+    pgdata = setup.BASE / "grafana" / settings["companion_data_path"]
+    version = pgdata / "PG_VERSION"
+    if version.is_symlink() or not version.is_file():
+        raise setup.SetupError("Grafana PostgreSQL data directory is missing")
+    if version.read_text().strip() != settings["companion_version"]:
+        raise setup.SetupError("Grafana PostgreSQL version differs from the pinned image")
+    # The old SQLite file may remain on the volume for rollback, but it is no
+    # longer the authoritative store.
 
 
 class HashingReader:
@@ -619,9 +762,27 @@ def capture(component, identifier):
             raise setup.SetupError("writer is not controlled by the expected operator resource")
     elif owners:
         raise setup.SetupError("unexpected owner controls the writer")
-    pods = claim_pods(setup.PROTECTED[component]["claim"])
+    settings = setup.PROTECTED[component]
+    pods = claim_pods(settings["claim"])
     if len(pods) != 1 or not setup.ready(pods[0]):
         raise setup.SetupError("expected one ready production PVC holder before capture")
+    companion_state = {}
+    if "companion_kind" in settings:
+        companion_pods = claim_pods(settings["companion_claim"])
+        if len(companion_pods) != 1 or not setup.ready(companion_pods[0]):
+            raise setup.SetupError("expected one ready PostgreSQL companion before capture")
+        companion_claim, companion_volume = setup.check_companion_binding(component, settings)
+        companion_resource = companion(component)
+        companion_state = {
+            "companion_uid": companion_resource["metadata"]["uid"],
+            "companion_hash": controller_hash(companion_resource),
+            "companion_original_replicas": companion_resource["spec"].get("replicas"),
+            "companion_claim_uid": companion_claim["metadata"]["uid"],
+            "companion_volume_uid": companion_volume["metadata"]["uid"],
+            "companion_pod_uids": [companion_pods[0]["metadata"]["uid"]],
+        }
+        if companion_state["companion_original_replicas"] != 1:
+            raise setup.SetupError("PostgreSQL companion replica count changed before capture")
     runtime_containers()
     if component == "grafana":
         check_grafana_backend()
@@ -630,13 +791,14 @@ def capture(component, identifier):
     state = {"backup_id": identifier, "component": component, "phase": "quiescing",
              "original_replicas": 1, "workload_uid": original["metadata"]["uid"],
              "controller_hash": controller_hash(original), "pod_uids": [pods[0]["metadata"]["uid"]],
-             "claim_uid": saved(setup.RECOVERY / (setup.PROTECTED[component]["claim"] + ".pvc.json"))["metadata"]["uid"],
-             "volume_uid": saved(setup.RECOVERY / (setup.PROTECTED[component]["volume"] + ".pv.json"))["metadata"]["uid"],
-             "started_at": now()}
+             "claim_uid": saved(setup.RECOVERY / (settings["claim"] + ".pvc.json"))["metadata"]["uid"],
+             "volume_uid": saved(setup.RECOVERY / (settings["volume"] + ".pv.json"))["metadata"]["uid"],
+             "started_at": now(), **companion_state}
     if original_operator:
         state.update({"operator_uid": original_operator["metadata"]["uid"],
                       "operator_hash": operator_hash(original_operator),
                       "operator_original_paused": original_operator["spec"].get("paused")})
+    check_journal(state, component)
     pending = root / (".pending-" + identifier)
     pending.mkdir(mode=0o700)
     os.chown(pending, 999, 999)
@@ -651,11 +813,13 @@ def capture(component, identifier):
         unchanged_dependencies(config)
         artifact_write(pending / "contents.json", json.dumps(contents, indent=2) + "\n")
         artifact_write(pending / "configuration.json", json.dumps(config, indent=2) + "\n")
-        settings = setup.PROTECTED[component]
         artifact_write(pending / "metadata.json", json.dumps({
             "backup_id": identifier, "component": component, "claim": settings["claim"],
             "image_id": settings["image_id"], "mount": settings["mount"], "sub_path": settings["sub_path"],
-            "captured_at": started, "completed_at": now(), "method": "stopped writers; complete PVC including WAL/head",
+            "companion_claim": settings.get("companion_claim"),
+            "companion_volume": settings.get("companion_volume"),
+            "captured_at": started, "completed_at": now(),
+            "method": "stopped writers; complete PVC including PostgreSQL PGDATA and WAL/head",
             "files": sum(item["type"] == "file" for item in contents),
             "file_bytes": sum(item.get("bytes", 0) for item in contents),
         }, indent=2) + "\n")
@@ -890,7 +1054,10 @@ def backup():
         service_health(component)
         after = setup.live_preflight(check_resources=False)
         for name in COMPONENTS:
-            for key in ("claim_uid", "volume_uid", "workload_uid"):
+            keys = ["claim_uid", "volume_uid", "workload_uid"]
+            if "companion_kind" in setup.PROTECTED[name]:
+                keys.extend(("companion_claim_uid", "companion_volume_uid", "companion_workload_uid"))
+            for key in keys:
                 if before[name][key] != after[name][key]:
                     raise setup.SetupError("production binding or controller was replaced during backup")
         upload(component, identifier)

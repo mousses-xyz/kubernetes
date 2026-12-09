@@ -462,7 +462,8 @@ def validation_job(component, state, current, code_name, *, target=None):
     target = checked_target(component, target or validation_target(component))
     denied = []
     for name, port in (("restic", 8000), ("kube-prometheus-stack-prometheus", 9090),
-                       ("kube-prometheus-stack-alertmanager", 9093), ("kube-prometheus-stack-grafana", 80), ("loki", 3100)):
+                       ("kube-prometheus-stack-alertmanager", 9093), ("kube-prometheus-stack-grafana", 80),
+                       ("loki", 3100), ("grafana-postgres", 5432)):
         service = setup.get_object("service", name, "monitoring")
         ips = service["spec"].get("clusterIPs") or [service["spec"]["clusterIP"]]
         denied.extend((str(ipaddress.ip_address(address)), port) for address in ips)

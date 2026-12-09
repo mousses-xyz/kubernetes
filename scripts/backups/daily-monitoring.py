@@ -64,10 +64,16 @@ def wait_for_dependencies():
             server = setup.get_object("deployment", "restic-server", NS)
             ready = server and server.get("status", {}).get("availableReplicas") == 1
             for component in COMPONENTS:
+                settings = setup.PROTECTED[component]
                 holders = [pod for pod in pods if pod.get("status", {}).get("phase") not in ("Succeeded", "Failed") and any(
-                    volume.get("persistentVolumeClaim", {}).get("claimName") == setup.PROTECTED[component]["claim"]
+                    volume.get("persistentVolumeClaim", {}).get("claimName") == settings["claim"]
                     for volume in pod["spec"].get("volumes", []))]
                 ready = ready and len(holders) == 1 and setup.ready(holders[0])
+                if "companion_kind" in settings:
+                    companions = [pod for pod in pods if pod.get("status", {}).get("phase") not in ("Succeeded", "Failed") and any(
+                        volume.get("persistentVolumeClaim", {}).get("claimName") == settings["companion_claim"]
+                        for volume in pod["spec"].get("volumes", []))]
+                    ready = ready and len(companions) == 1 and setup.ready(companions[0])
             if ready:
                 return
         except (setup.SetupError, subprocess.TimeoutExpired):
@@ -98,15 +104,21 @@ def preflight():
                 not all(restore.get(key) is True for key in ("archive_metadata_verified", "file_checksums_verified", "application_config_verified")) or
                 (component != "grafana" and restore.get("native_recovery_verified") is not True) or
                 (component in ("prometheus", "loki") and restore.get("recovery_error_counters") != 0) or
-                (component == "grafana" and (restore.get("sqlite_integrity") != "ok" or not restore.get("table_counts"))) or
+                (component == "grafana" and not (
+                    (restore.get("postgres_data_verified") is True and isinstance(restore.get("postgres_version"), str)) or
+                    (restore.get("sqlite_integrity") == "ok" and isinstance(restore.get("table_counts"), dict) and
+                     bool(restore["table_counts"])))) or
                 (component == "loki" and (restore.get("loopback_routes_verified") is not True or
                                           type(restore.get("historical_log_entries")) is not int or restore["historical_log_entries"] < 1))):
             raise setup.SetupError("initial isolated restore evidence is incomplete: " + component)
         journal = saved(native.journal_path(component))
-        native.check_journal(journal, component)
+        native.check_journal(journal, component, allow_legacy=True)
         if journal["phase"] != "resumed":
             raise setup.SetupError("recover the monitoring writer before daily preflight: " + component)
-        anchors[component] = {key: journal[key] for key in ("claim_uid", "volume_uid", "workload_uid")}
+        anchor_keys = ["claim_uid", "volume_uid", "workload_uid"]
+        if "companion_kind" in setup.PROTECTED[component] and "companion_uid" in journal:
+            anchor_keys.extend(("companion_claim_uid", "companion_volume_uid", "companion_workload_uid"))
+        anchors[component] = {key: journal[key] for key in anchor_keys}
     before = native.preflight()
     if any(before[component][key] != value for component, identity in anchors.items() for key, value in identity.items()):
         raise setup.SetupError("production storage or controller identity changed since its verified capture")
@@ -342,7 +354,7 @@ def backup():
     setup.live_preflight(check_resources=False)
     for component in COMPONENTS:
         journal = saved(native.journal_path(component))
-        native.check_journal(journal, component)
+        native.check_journal(journal, component, allow_legacy=True)
         if journal["backup_id"] != state["backup_id"] or journal["phase"] != "resumed":
             raise setup.SetupError("daily writer recovery evidence is incomplete: " + component)
         native.service_health(component)

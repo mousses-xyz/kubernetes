@@ -110,7 +110,7 @@ def verified_daily():
     for component in daily.COMPONENTS:
         result = latest["components"][component]
         journal = daily.saved(daily.native.journal_path(component))
-        daily.native.check_journal(journal, component)
+        daily.native.check_journal(journal, component, allow_legacy=True)
         if (result.get("result") != "passed" or result.get("backup_id") != latest["backup_id"] or
                 result.get("claim") != setup.PROTECTED[component]["claim"] or
                 not re.fullmatch(r"[0-9a-f]{64}", result.get("snapshot", "")) or

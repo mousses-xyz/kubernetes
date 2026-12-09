@@ -64,7 +64,21 @@ PROTECTED = {
         "sub_path": None,
         "workload_kind": "deployment",
         "workload_name": "kube-prometheus-stack-grafana",
-        "image_id": "docker.io/grafana/grafana@sha256:69a5d2d957ca0bba434c160dcd4f2d07de9d6c756a0ba10ae7f52b72ced1e4cc"
+        "image_id": "docker.io/grafana/grafana@sha256:dfc2d145e21ddb7b3fe265be534b81cf528d6cfe264c5dd8ba00ef370da55fb6",
+        # PostgreSQL lives in a subdirectory of the Grafana volume so the
+        # existing stopped-writer capture contains both stores.
+        "companion_kind": "statefulset",
+        "companion_name": "grafana-postgres",
+        "companion_container": "postgres",
+        "companion_claim": "data-grafana-postgres-0",
+        "companion_volume": "monitoring-grafana-postgres",
+        "companion_size": "5Gi",
+        "companion_uid": 999,
+        "companion_gid": 999,
+        "companion_subdir": "postgres",
+        "companion_data_path": "postgres/pgdata",
+        "companion_version": "17",
+        "companion_image_id": "docker.io/library/postgres@sha256:747d5ed1fdeeb124b880fbe3d7c6557d2c4064ae41d6b6297d417882effce4be"
     },
     "loki": {
         "claim": "storage-loki-0",
@@ -366,6 +380,36 @@ def capture_dependencies(pods):
     return index
 
 
+def check_companion_binding(component, settings, *, state=None):
+    claim = get_object("pvc", settings["companion_claim"], NAMESPACE)
+    volume = get_object("pv", settings["companion_volume"])
+    path = BASE / component / settings["companion_subdir"]
+    affinity = {"required": {"nodeSelectorTerms": [{"matchExpressions": [
+        {"key": "kubernetes.io/hostname", "operator": "In", "values": ["openmediavault"]}]}]}}
+    if (not claim or not volume or claim.get("status", {}).get("phase") != "Bound" or
+            volume.get("status", {}).get("phase") != "Bound" or
+            claim["spec"].get("volumeName") != settings["companion_volume"] or
+            volume["spec"].get("claimRef", {}).get("uid") != claim["metadata"]["uid"] or
+            volume["spec"].get("local", {}).get("path") != str(path) or
+            volume["spec"].get("nodeAffinity") != affinity or
+            volume["spec"].get("persistentVolumeReclaimPolicy") != "Retain" or
+            any(item["spec"].get("accessModes") != ["ReadWriteOnce"] or
+                item["spec"].get("storageClassName") != "monitoring-local" or
+                item["spec"].get("volumeMode", "Filesystem") != "Filesystem" for item in (claim, volume)) or
+            volume["spec"].get("capacity", {}).get("storage") != settings["companion_size"]):
+        raise SetupError("companion binding differs from the verified inventory: " + settings["companion_claim"])
+    if state is not None and (claim["metadata"]["uid"] != state["companion_claim_uid"] or
+                              volume["metadata"]["uid"] != state["companion_volume_uid"]):
+        raise SetupError("companion PVC/PV identity changed: " + component)
+    checked_directory(path)
+    if not path.is_dir():
+        raise SetupError("companion volume directory is missing: " + str(path))
+    owner = path.stat()
+    if (owner.st_uid, owner.st_gid) != (settings["companion_uid"], settings["companion_gid"]):
+        raise SetupError("companion data directory ownership changed: " + settings["companion_claim"])
+    return claim, volume
+
+
 def live_preflight(*, check_resources=True):
     nodes = json.loads(kube("get", "nodes", "-o", "json", capture=True).stdout)["items"]
     if [node["metadata"]["name"] for node in nodes] != ["openmediavault"]:
@@ -421,6 +465,44 @@ def live_preflight(*, check_resources=True):
         workload = get_object(settings["workload_kind"], settings["workload_name"], NAMESPACE)
         if not workload or workload["spec"].get("replicas") != 1:
             raise SetupError("production replica count changed: " + component)
+        companion_identity = {}
+        if "companion_kind" in settings:
+            companion_claim, companion_volume = check_companion_binding(component, settings)
+            companion_workload = get_object(settings["companion_kind"], settings["companion_name"], NAMESPACE)
+            if not companion_workload or companion_workload["spec"].get("replicas") != 1:
+                raise SetupError("companion replica count changed: " + component)
+            check_retention(companion_workload)
+            companions = [candidate for candidate in pods if any(
+                item["name"] == settings["companion_container"] for item in candidate["spec"].get("containers", []))
+                and candidate.get("status", {}).get("phase") not in ("Succeeded", "Failed")]
+            if len(companions) != 1 or not ready(companions[0]) or companions[0]["spec"].get("nodeName") != "openmediavault":
+                raise SetupError("expected exactly one ready PostgreSQL companion on OMV: " + component)
+            companion_pod = companions[0]
+            companion_container = next(item for item in companion_pod["spec"]["containers"]
+                                       if item["name"] == settings["companion_container"])
+            companion_status = next((item for item in companion_pod.get("status", {}).get("containerStatuses", [])
+                                     if item["name"] == settings["companion_container"]), {})
+            companion_mounts = {item["name"]: item for item in companion_pod["spec"].get("volumes", [])}
+            if (companion_status.get("imageID") != settings["companion_image_id"] or
+                    not companion_status.get("ready") or
+                    not any(mount.get("mountPath") == "/var/lib/postgresql/data" and not mount.get("readOnly") and
+                            (mount.get("subPath") or None) is None and not mount.get("subPathExpr") and
+                            companion_mounts[mount["name"]].get("persistentVolumeClaim", {}).get("claimName") ==
+                            settings["companion_claim"] and
+                            not companion_mounts[mount["name"]]["persistentVolumeClaim"].get("readOnly")
+                            for mount in companion_container.get("volumeMounts", []))):
+                raise SetupError("companion image or writable claim mount changed: " + component)
+            evidence.extend(((settings["companion_claim"] + ".pvc.json", companion_claim),
+                             (settings["companion_volume"] + ".pv.json", companion_volume),
+                             (settings["companion_name"] + ".statefulset.json", companion_workload)))
+            production.append(companion_pod)
+            companion_identity = {
+                "companion_claim_uid": companion_claim["metadata"]["uid"],
+                "companion_volume_uid": companion_volume["metadata"]["uid"],
+                "companion_workload_uid": companion_workload["metadata"]["uid"],
+                "companion_pod_uid": companion_pod["metadata"]["uid"],
+                "companion_image_id": companion_status["imageID"],
+            }
         if "operator_kind" in settings:
             operator = get_object(settings["operator_kind"], settings["operator_name"], NAMESPACE)
             if not operator or operator["spec"].get("replicas", 1) != 1 or operator["spec"].get("paused", False):
@@ -433,7 +515,8 @@ def live_preflight(*, check_resources=True):
                                  "workload_uid": workload["metadata"]["uid"], "pod_uid": pod["metadata"]["uid"],
                                  "image_id": status["imageID"],
                                  "restarts": {item["name"]: item["restartCount"]
-                                              for item in pod["status"].get("containerStatuses", [])}}
+                                              for item in pod["status"].get("containerStatuses", [])},
+                                 **companion_identity}
     if check_resources:
         resource_budget(node, pods)
     for filename, resource in evidence:

@@ -257,8 +257,10 @@ def validate_files(files):
                     ("archive_metadata_verified", "file_checksums_verified", "application_config_verified")),
                 "saved isolated restore verification differs")
         if component == "grafana":
-            require(result.get("sqlite_integrity") == "ok" and isinstance(result.get("table_counts"), dict) and
-                    bool(result["table_counts"]), "saved Grafana database verification is incomplete")
+            require((result.get("postgres_data_verified") is True and
+                     isinstance(result.get("postgres_version"), str)) or
+                    (result.get("sqlite_integrity") == "ok" and isinstance(result.get("table_counts"), dict) and
+                     bool(result["table_counts"])), "saved Grafana database verification is incomplete")
         else:
             require(result.get("native_recovery_verified") is True, "saved native recovery verification is incomplete")
         if component in ("prometheus", "loki"):

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Rootless, offline extraction and loopback-only checks inside restore Jobs."""
 
-import configparser
 from datetime import datetime, timezone
 from decimal import Decimal
 import errno
@@ -11,11 +10,13 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import socket
 import sqlite3
 import stat
 import sys
 import tarfile
+import tempfile
 import time
 import traceback
 from urllib.error import HTTPError, URLError
@@ -223,22 +224,57 @@ def loki_config(config):
     }
 
 
-def sqlite_check(tree, config, workload):
-    ini = configparser.ConfigParser(interpolation=None)
-    ini.read_string(config["dependencies"]["configmap"]["kube-prometheus-stack-grafana"]["data"]["grafana.ini"])
-    container = next(item for item in workload["spec"]["template"]["spec"]["containers"] if item["name"] == "grafana")
-    require(ini.get("database", "type", fallback="sqlite3") == "sqlite3" and not ini.get("database", "url", fallback="") and
-            not container.get("envFrom") and not any(item["name"].startswith("GF_DATABASE_") for item in container.get("env", [])) and
-            not any("database." in item for item in container.get("args", [])), "Grafana backend differs from local SQLite")
+def sqlite_check(tree):
+    result = {}
     database = tree / "grafana.db"
-    require(database.is_file() and not database.is_symlink(), "restored Grafana database is missing")
-    with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as connection:
-        require(connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "Grafana SQLite integrity check failed")
-        tables = [row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
-        require({"dashboard", "user", "data_source"}.issubset(tables), "Grafana database lacks expected tables")
-        counts = {name: connection.execute('SELECT count(*) FROM "' + name.replace('"', '""') + '"').fetchone()[0]
-                  for name in tables}
-    return {"sqlite_integrity": "ok", "sqlite_tables": len(counts), "table_counts": counts}
+    if not database.exists() and not database.is_symlink():
+        return result
+    require(database.is_file() and not database.is_symlink(), "restored Grafana SQLite rollback database is invalid")
+    # Open a writable copy so a captured WAL can be replayed without touching
+    # the extracted archive.
+    with tempfile.TemporaryDirectory(dir="/tmp") as temporary:
+        copy = Path(temporary) / "grafana.db"
+        shutil.copy2(database, copy)
+        for suffix in ("-wal", "-shm"):
+            source = Path(str(database) + suffix)
+            if source.is_file() and not source.is_symlink():
+                shutil.copy2(source, str(copy) + suffix)
+        with sqlite3.connect(copy) as connection:
+            require(connection.execute("PRAGMA integrity_check").fetchall() == [("ok",)],
+                    "Grafana SQLite integrity check failed")
+            tables = [row[0] for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")]
+            require({"dashboard", "user", "data_source"}.issubset(tables),
+                    "Grafana database lacks expected tables")
+            counts = {name: connection.execute(
+                'SELECT count(*) FROM "' + name.replace('"', '""') + '"').fetchone()[0]
+                for name in tables}
+    result.update({"sqlite_integrity": "ok", "sqlite_tables": len(counts), "table_counts": counts})
+    return result
+
+
+def grafana_check(tree, config, workload, expected):
+    result = sqlite_check(tree)
+    container = next(item for item in workload["spec"]["template"]["spec"]["containers"] if item["name"] == "grafana")
+    env = {item["name"]: item for item in container.get("env", [])}
+    require(env.get("GF_DATABASE_TYPE", {}).get("value") == "postgres",
+            "restored Grafana configuration is not PostgreSQL")
+    require(env.get("GF_DATABASE_PASSWORD", {}).get("valueFrom", {}).get("secretKeyRef", {}).get("name") ==
+            "grafana-postgres", "restored Grafana database password reference differs")
+    pgdata = tree / expected.get("companion_data_path", "postgres/pgdata")
+    require(pgdata.is_dir() and not pgdata.is_symlink(), "restored PostgreSQL data directory is missing")
+    version = (pgdata / "PG_VERSION").read_text().strip()
+    require(re.fullmatch(r"\d+", version) and version == expected.get("companion_version", version),
+            "restored PostgreSQL version differs")
+    control = pgdata / "global" / "pg_control"
+    require(control.is_file() and not control.is_symlink(), "restored PostgreSQL control file is missing")
+    require((pgdata / "base").is_dir() and any(item.is_dir() for item in (pgdata / "base").iterdir()),
+            "restored PostgreSQL base directory is empty")
+    require((pgdata / "pg_wal").is_dir(), "restored PostgreSQL WAL directory is missing")
+    require(not (pgdata / "postmaster.pid").exists(),
+            "restored PostgreSQL data directory was not shut down cleanly")
+    result.update({"postgres_version": version, "postgres_data_verified": True})
+    return result
 
 
 def extract(source, root, identifier, component, expected, checksums):
@@ -285,7 +321,7 @@ def extract(source, root, identifier, component, expected, checksums):
               "archive_metadata_verified": True, "file_checksums_verified": True, "application_config_verified": True,
               "scratch_ownership": "validator; original numeric ownership retained in archive"}
     if component == "grafana":
-        result.update(sqlite_check(pending / "volume", config, workload))
+        result.update(grafana_check(pending / "volume", config, workload, expected))
     write(pending / "extracted.json", result)
     for child in ("volume", "work", "extracted.json"):
         (pending / child).rename(root / child)

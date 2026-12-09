@@ -183,7 +183,7 @@ def install_locked(revision):
     for component in native.COMPONENTS:
         result = proof["components"][component]
         journal = native.saved(native.journal_path(component))
-        native.check_journal(journal, component)
+        native.check_journal(journal, component, allow_legacy=True)
         if (journal["phase"] != "resumed" or result.get("result") != "passed" or
                 result.get("backup_id") != state["backup_id"] or
                 result.get("claim") != setup.PROTECTED[component]["claim"]):
