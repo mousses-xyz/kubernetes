@@ -152,6 +152,12 @@ spec:
       image:
         tag: 13.2.8-distroless
         sha: dfc2d145e21ddb7b3fe265be534b81cf528d6cfe264c5dd8ba00ef370da55fb6
+      # Resolve grafana-postgres and loki-gateway as absolute cluster names
+      # instead of trying the host search domains first.
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
       env:
         GF_DATABASE_TYPE: postgres
         GF_DATABASE_HOST: grafana-postgres.monitoring.svc.cluster.local:5432
