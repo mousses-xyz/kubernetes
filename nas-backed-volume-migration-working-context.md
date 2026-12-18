@@ -2,7 +2,7 @@
 
 ## purpose and operating rules
 
-This is the handoff for the active three-stage migration tracked in [`nas-backed-volume-migration-plan.md`](nas-backed-volume-migration-plan.md). The approved direction is VolSync + Restic for PVC backup/restore, with database-native capture for databases. Keep existing production PVs/PVCs during backup onboarding, use array-backed storage on `openmediavault`, and complete the OMV-only stages before planning other nodes or PostgreSQL HA. Backups on the same host/array improve recovery history but do not protect against loss of that host or array.
+This is the handoff for the active three-stage migration tracked in [`nas-backed-volume-migration-plan.md`](nas-backed-volume-migration-plan.md). The approved direction is VolSync + Restic for PVC backup/restore, with database-native capture for databases. Keep existing production PVs/PVCs during backup onboarding, use array-backed storage on `openmediavault`, and complete the OMV-only stages before planning other nodes or PostgreSQL HA, except for the approved cordoned `k3s-worker-1` exception below. Backups on the same host/array improve recovery history but do not protect against loss of that host or array.
 
 The working branch is `codex/longhorn-omv-bootstrap`. At the current fetched refs, `origin/develop` (`8e068e7`) is an ancestor of this branch, so the earlier request to rebase on `develop` is satisfied. The LiteLLM config change is already in this branch's history (`bfaaebe` and adjacent LiteLLM commits). Avoid rewriting the shared branch again: OMV's `git pull --ff-only` workflow depends on the topic branch remaining fast-forwardable.
 
@@ -39,6 +39,10 @@ Namespace order is sequential and gated by the migration plan. Monitoring, n8n, 
 | pds | consistent SQLite/blob capture, initial and daily VolSync backups, isolated no-network restore and smoke test, daily schedule, and retention proof verified at revision `211e9ec` | off-host age export and independent verification deferred by the user on 2026-11-25; first timer-triggered run due 2026-11-26 06:00 MST; VM `104` remains up until the export passes |
 
 Detailed historical receipts and implementation notes remain in `nas-backed-volume-migration-plan.md`; this file is the concise operational handoff.
+
+## cordoned worker exception
+
+The owner approved joining `k3s-worker-1` (`10.9.20.15`, Proxmox VM `115` on `kitty`) before stage 3 as a general-purpose worker, with the explicit condition that it stays **cordoned** until the stage-3 gate is satisfied and the owner approves uncordoning. No application workloads or PVs move to it; OMV pins and bindings remain unchanged. It is joined at k3s `v1.33.5+k3s1` with `node-role.kubernetes.io/worker=true`, `topology.kubernetes.io/zone=proxmox`, and `svccontroller.k3s.cattle.io/enablelb=false`; no ServiceLB or non-DaemonSet workload runs on it. After a join, run `scripts/k3s/finalize-worker.py` on OMV to apply the worker label, cordon, and verify; see `hosts/k3s-worker-1/README.md`.
 
 ## PDS current state
 
