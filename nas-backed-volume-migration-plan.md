@@ -37,7 +37,7 @@ for **each namespace**, in table order:
 5. verify application health, scheduled backup completion, retention, and the ability to recover using saved credentials. retain original bindings and data through verification. any required binding change needs a final consistent backup and a controlled cutover with writers stopped.
 6. report the namespace result and stop. provide exact commands for the user to run; do not infer successful execution from generated manifests.
 
-**approval is per namespace.** wait for explicit user approval before starting the next namespace. at each stage boundary, obtain separate explicit approval before starting the next stage. do not join or enable other nodes during stages 1–3. every listed namespace remains pinned to OMV throughout these stages.
+**approval is per namespace.** wait for explicit user approval before starting the next namespace. at each stage boundary, obtain separate explicit approval before starting the next stage. do not join or enable other nodes during stages 1–3, except for the approved cordoned-worker exception below. every listed namespace remains pinned to OMV throughout these stages.
 
 ## stage 1 — least impact
 
@@ -76,6 +76,12 @@ stop after each namespace. after the stage 2 namespaces, obtain separate approva
 | `vaultwarden` | data | — | separate live data from the nested backup repository; use a consistent database backup coordinated with attachments. restore and verify login and client sync. |
 
 stop after each namespace. after `vaultwarden`, report completion of all three stages and obtain explicit approval before making other nodes available.
+
+### approved exception: cordoned `k3s-worker-1`
+
+on 2026-12-17 the owner approved joining `k3s-worker-1` as a general-purpose worker before stage 3 completes, as an exception to the rule against joining other nodes during stages 1–3. the node must remain **cordoned** until the stage-3 migration gate is satisfied and the owner explicitly approves uncordoning; it is not available for application workloads or PVs, and all existing OMV pins and bindings remain unchanged. host details and verification commands are in [`hosts/k3s-worker-1/README.md`](hosts/k3s-worker-1/README.md).
+
+the worker is Proxmox VM `115` on `kitty` at `10.9.20.15`, joined at k3s `v1.33.5+k3s1` with `node-role.kubernetes.io/worker=true`, `topology.kubernetes.io/zone=proxmox`, and `svccontroller.k3s.cattle.io/enablelb=false`. no `svclb-traefik-*` or non-DaemonSet workload runs on it. after the Ansible join from the `homelab` repository, `scripts/k3s/finalize-worker.py` run on `openmediavault` applies the worker label, cordons the node, and verifies the state; it is idempotent and keeps the cordon in place.
 
 ## after stage 3 — node moves and database HA
 
