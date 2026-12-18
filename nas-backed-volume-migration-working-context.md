@@ -42,7 +42,7 @@ Detailed historical receipts and implementation notes remain in `nas-backed-volu
 
 ## cordoned worker exception
 
-The owner approved joining `k3s-worker-1` (`10.9.20.15`, Proxmox VM `115` on `kitty`) before stage 3 as a general-purpose worker, with the explicit condition that it stays **cordoned** until the stage-3 gate is satisfied and the owner approves uncordoning. No application workloads or PVs move to it; OMV pins and bindings remain unchanged. It is joined at k3s `v1.33.5+k3s1` with `node-role.kubernetes.io/worker=true`, `topology.kubernetes.io/zone=proxmox`, and `svccontroller.k3s.cattle.io/enablelb=false`; no ServiceLB or non-DaemonSet workload runs on it. After a join, run `scripts/k3s/finalize-worker.py` on OMV to apply the worker label, cordon, and verify; see `hosts/k3s-worker-1/README.md`.
+The owner approved joining `k3s-worker-1` (`10.9.20.15`, Proxmox VM `115` on `kitty`) before stage 3 as a general-purpose worker, with the explicit condition that it stays **cordoned** until the stage-3 gate is satisfied and the owner approves uncordoning. No application workloads or PVs move to it; OMV pins and bindings remain unchanged. It is joined at k3s `v1.33.5+k3s1` with `node-role.kubernetes.io/worker=true`, `topology.kubernetes.io/zone=proxmox`, and `svccontroller.k3s.cattle.io/enablelb=false`; no ServiceLB or non-DaemonSet workload runs on it. `openmediavault` has `svccontroller.k3s.cattle.io/enablelb=true` so ServiceLB remains in allow-list mode with OMV eligible and the worker excluded; this server label is required before any worker join. After a join, run `scripts/k3s/finalize-worker.py` on OMV to ensure the server label, apply the worker label, cordon, and verify; see `hosts/k3s-worker-1/README.md`.
 
 ## PDS current state
 

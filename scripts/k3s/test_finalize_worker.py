@@ -51,6 +51,12 @@ def pod(name, namespace, owner_kind, owner_name):
 class FakeCluster:
     def __init__(self, node, pods=None):
         self.node = node
+        self.server_node = {
+            "metadata": {
+                "name": finalize.NODE,
+                "labels": {finalize.SERVICE_LB_KEY: finalize.SERVICE_LB_ALLOW_VALUE},
+            }
+        }
         self.pods = pods if pods is not None else [
             pod("kube-prometheus-stack-prometheus-node-exporter-abcde", "monitoring",
                 "DaemonSet", "kube-prometheus-stack-prometheus-node-exporter")
@@ -59,8 +65,14 @@ class FakeCluster:
 
     def kube(self, *arguments, **_options):
         self.calls.append(arguments)
-        if arguments[:3] == ("get", "node", finalize.WORKER):
-            return SimpleNamespace(stdout="" if self.node is None else json.dumps(self.node))
+        if arguments[:2] == ("get", "node"):
+            if arguments[2] == finalize.WORKER:
+                node = self.node
+            elif arguments[2] == finalize.NODE:
+                node = self.server_node
+            else:
+                raise AssertionError("unexpected synthetic node lookup: " + repr(arguments))
+            return SimpleNamespace(stdout="" if node is None else json.dumps(node))
         if arguments[:1] == ("cordon",):
             self.node["spec"]["unschedulable"] = True
             self.node.setdefault("spec", {}).setdefault("taints", [])
@@ -71,8 +83,11 @@ class FakeCluster:
         if arguments[:1] == ("label",):
             assignment = next(argument for argument in arguments if "=" in argument)
             key, value = assignment.split("=", 1)
-            self.node["metadata"]["labels"][key] = value
-            return SimpleNamespace(stdout="node/" + finalize.WORKER + " labeled\n")
+            node = self.node if arguments[2] == finalize.WORKER else self.server_node
+            if node is None:
+                raise AssertionError("synthetic label target is missing: " + repr(arguments))
+            node["metadata"]["labels"][key] = value
+            return SimpleNamespace(stdout="node/" + arguments[2] + " labeled\n")
         if arguments[:2] == ("get", "pods"):
             return SimpleNamespace(stdout=json.dumps({"items": self.pods}))
         raise AssertionError("unexpected synthetic kubectl call: " + repr(arguments))
@@ -116,6 +131,29 @@ class FinalizeWorkerTests(unittest.TestCase):
         self.assertEqual(result["metadata"]["labels"][finalize.WORKER_ROLE_KEY], "true")
         self.assertEqual(pods, ["monitoring/kube-prometheus-stack-prometheus-node-exporter-abcde"])
         self.assertEqual(cluster.writes(), [])
+
+    def test_labels_server_for_service_lb_allow_list(self):
+        cluster = FakeCluster(make_node())
+        cluster.server_node = {"metadata": {"name": finalize.NODE, "labels": {}}}
+        self.use_cluster(cluster)
+        version, node, pods = finalize.finish_worker(timeout=1)
+        self.assertEqual(version, VERSION)
+        self.assertEqual(cluster.server_node["metadata"]["labels"][finalize.SERVICE_LB_KEY], "true")
+        self.assertEqual(cluster.node["metadata"]["labels"][finalize.WORKER_ROLE_KEY], "true")
+        write_calls = cluster.writes()
+        self.assertEqual(write_calls[0][0], "label")
+        self.assertEqual(write_calls[0][2], finalize.NODE)
+        self.assertIn(finalize.SERVICE_LB_KEY + "=" + finalize.SERVICE_LB_ALLOW_VALUE, write_calls[0])
+
+    def test_missing_server_node_stops_before_changes(self):
+        cluster = FakeCluster(make_node())
+        cluster.server_node = None
+        self.use_cluster(cluster)
+        with self.assertRaises(finalize.ProvisionError) as caught:
+            finalize.finish_worker(timeout=1)
+        self.assertIn(finalize.NODE + " node not found", str(caught.exception))
+        self.assertEqual(cluster.writes(), [])
+        self.assertNotIn(finalize.WORKER_ROLE_KEY, cluster.node["metadata"]["labels"])
 
     def test_version_mismatch_stops_before_changes(self):
         cluster = FakeCluster(make_node(version="v1.33.4+k3s1"))

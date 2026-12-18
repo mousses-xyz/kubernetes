@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """Finish k3s-worker-1 provisioning from openmediavault: label, cordon, and verify.
 
+k3s ServiceLB switches to allow-list mode as soon as any node carries the
+svccontroller.k3s.cattle.io/enablelb label, so openmediavault must be labeled
+enablelb=true before a worker with enablelb=false joins. This script enforces
+that server label before checking the worker.
+
 Run on openmediavault as root after the Ansible join completes:
     sudo python3 -B scripts/k3s/finalize-worker.py
 """
@@ -19,9 +24,11 @@ NODE = "openmediavault"
 WORKER = "k3s-worker-1"
 WORKER_ROLE_KEY = "node-role.kubernetes.io/worker"
 WORKER_ROLE_VALUE = "true"
+SERVICE_LB_KEY = "svccontroller.k3s.cattle.io/enablelb"
+SERVICE_LB_ALLOW_VALUE = "true"
 EXPECTED_AGENT_LABELS = {
     "topology.kubernetes.io/zone": "proxmox",
-    "svccontroller.k3s.cattle.io/enablelb": "false",
+    SERVICE_LB_KEY: "false",
 }
 CORDON_TAINT = ("node.kubernetes.io/unschedulable", "NoSchedule")
 DEFAULT_TIMEOUT = 300
@@ -128,6 +135,24 @@ def ensure_cordoned(node):
     kube("cordon", WORKER, capture=True)
 
 
+def ensure_server_service_lb_label():
+    node = get_node(NODE)
+    if node is None:
+        raise ProvisionError(NODE + " node not found")
+    labels = node.get("metadata", {}).get("labels") or {}
+    if labels.get(SERVICE_LB_KEY) == SERVICE_LB_ALLOW_VALUE:
+        print(NODE + " already has " + SERVICE_LB_KEY + "=" + SERVICE_LB_ALLOW_VALUE, flush=True)
+        return
+    print("labeling " + NODE + " " + SERVICE_LB_KEY + "=" + SERVICE_LB_ALLOW_VALUE, flush=True)
+    kube("label", "node", NODE, SERVICE_LB_KEY + "=" + SERVICE_LB_ALLOW_VALUE, "--overwrite", capture=True)
+    node = get_node(NODE)
+    if node is None:
+        raise ProvisionError(NODE + " disappeared after ServiceLB label")
+    labels = node.get("metadata", {}).get("labels") or {}
+    if labels.get(SERVICE_LB_KEY) != SERVICE_LB_ALLOW_VALUE:
+        raise ProvisionError(NODE + " is missing " + SERVICE_LB_KEY + "=" + SERVICE_LB_ALLOW_VALUE)
+
+
 def ensure_worker_label(node):
     labels = node.get("metadata", {}).get("labels") or {}
     if labels.get(WORKER_ROLE_KEY) == WORKER_ROLE_VALUE:
@@ -164,6 +189,7 @@ def verify_pods():
 
 def finish_worker(*, timeout=DEFAULT_TIMEOUT):
     version = server_version()
+    ensure_server_service_lb_label()
     node = wait_for_node(WORKER, timeout=timeout)
     validate_node(node, version, require_cordoned=False, require_worker_label=False)
     print(WORKER + " is Ready at " + version + " with expected zone and ServiceLB labels", flush=True)

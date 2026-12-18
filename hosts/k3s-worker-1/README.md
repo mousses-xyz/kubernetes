@@ -21,7 +21,8 @@ this host is provisioned and managed by the sibling [homelab repository](https:/
 
 - labels: `node-role.kubernetes.io/worker=true`, `topology.kubernetes.io/zone=proxmox`, `svccontroller.k3s.cattle.io/enablelb=false`
 - no AI or scheduling taint; only the standard `node.kubernetes.io/unschedulable:NoSchedule` cordon taint while the node is cordoned
-- ServiceLB is disabled with `svccontroller.k3s.cattle.io/enablelb=false`; no `svclb-traefik-*` pod may run on this node
+- ServiceLB is disabled on this worker with `svccontroller.k3s.cattle.io/enablelb=false`; no `svclb-traefik-*` pod may run on this node
+- k3s ServiceLB switches to allow-list mode as soon as **any** node carries `svccontroller.k3s.cattle.io/enablelb`, even with value `false`. `openmediavault` must have `svccontroller.k3s.cattle.io/enablelb=true` before a worker joins; without a `true` node, `svclb-traefik` is removed and OMV port 443 stops listening
 - `node-role.kubernetes.io/worker=true` is applied after join with `kubectl label`: kubelet rejects `node-role.kubernetes.io/*` in `--node-labels`, and the worker's kubelet credentials cannot modify that label
 
 ## cordon policy
@@ -36,6 +37,12 @@ the node was approved to join before the NAS-backed volume migration stage 3 gat
 
 ## provisioning completion
 
+before joining a worker, ensure the OMV server is in the ServiceLB allow-list:
+
+```bash
+sudo kubectl label node openmediavault svccontroller.k3s.cattle.io/enablelb=true --overwrite
+```
+
 after the `homelab` Ansible join playbook returns, run the idempotent finishing script on `openmediavault` from this repository checkout:
 
 ```bash
@@ -43,19 +50,22 @@ git pull --ff-only
 sudo python3 -B scripts/k3s/finalize-worker.py
 ```
 
-the script waits for `k3s-worker-1` to be Ready, verifies the k3s version and agent-applied labels, cordons the node before applying the worker role label, and rejects any ServiceLB or non-DaemonSet pod on the node. it refuses to run unless root on `openmediavault`.
+the script first ensures `openmediavault` has `svccontroller.k3s.cattle.io/enablelb=true`, then waits for `k3s-worker-1` to be Ready, verifies the k3s version and agent-applied labels, cordons the node before applying the worker role label, and rejects any ServiceLB or non-DaemonSet pod on the node. it refuses to run unless root on `openmediavault`.
 
 ## verification
 
 run on `openmediavault`:
 
 ```bash
+sudo kubectl get node openmediavault --show-labels | grep -o 'svccontroller[^,]*'
+sudo kubectl get pods -n kube-system -o wide | grep svclb
 sudo kubectl get node k3s-worker-1 -o wide --show-labels
 sudo kubectl get pods -A -o wide --field-selector spec.nodeName=k3s-worker-1
 ```
 
 expected:
 
+- `openmediavault` has `svccontroller.k3s.cattle.io/enablelb=true` and `svclb-traefik-*` runs on OMV only
 - node is `Ready,SchedulingDisabled` at `v1.33.5+k3s1`
 - labels include `node-role.kubernetes.io/worker=true`, `topology.kubernetes.io/zone=proxmox`, and `svccontroller.k3s.cattle.io/enablelb=false`
 - no `svclb-traefik-*` pod and no application workload pods on the node
@@ -63,4 +73,4 @@ expected:
 
 ## current state
 
-verified 2026-12-17: joined and cordoned; k3s-agent and qemu-guest-agent are active, labels match, and only the monitoring node-exporter DaemonSet pod is running on the node with zero restarts.
+verified 2026-12-18: joined and cordoned; k3s-agent and qemu-guest-agent are active, labels match, and only the monitoring node-exporter DaemonSet pod is running on the node with zero restarts. `openmediavault` carries `svccontroller.k3s.cattle.io/enablelb=true` and hosts the `svclb-traefik-*` pod; an earlier allow-list gap was fixed by adding that server label.
